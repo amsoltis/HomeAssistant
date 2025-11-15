@@ -1,0 +1,151 @@
+cat << 'EOF' > bootstrap_homelab.sh
+#!/bin/bash
+set -e
+
+echo "=============================="
+echo "🏠 HOMELAB BOOTSTRAP START"
+echo "=============================="
+
+sudo apt update && sudo apt upgrade -y
+
+sudo apt install -y ca-certificates curl gnupg lsb-release git \
+    ethtool usbutils vainfo intel-media-va-driver-non-free \
+    ufw jq
+
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+    | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+| sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+sudo curl -L \
+"https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" \
+-o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+
+sudo usermod -aG docker $USER
+
+mkdir -p ~/docker/{homeassistant,zwavejs,frigate,portainer,watchtower}
+sudo mkdir -p /media/frigate
+sudo chmod -R 777 /media/frigate
+
+ZWAVE=$(ls /dev/serial/by-id/ 2>/dev/null | head -n 1 || true)
+if [ -z "$ZWAVE" ]; then
+    ZWAVE_PATH="REPLACE_ME_LATER"
+else
+    ZWAVE_PATH="/dev/serial/by-id/$ZWAVE"
+fi
+
+cat <<EOFA > ~/docker/homeassistant/docker-compose.yml
+version: "3.9"
+services:
+  homeassistant:
+    container_name: homeassistant
+    image: ghcr.io/home-assistant/home-assistant:stable
+    volumes:
+      - ./config:/config
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      - TZ=America/Chicago
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+EOFA
+
+cat <<EOFB > ~/docker/zwavejs/docker-compose.yml
+version: "3.9"
+services:
+  zwavejs:
+    container_name: zwavejs
+    image: zwavejs/zwavejs2mqtt:latest
+    restart: unless-stopped
+    tty: true
+    stop_signal: SIGINT
+    ports:
+      - "8091:8091"
+      - "3000:3000"
+    devices:
+      - "$ZWAVE_PATH:/dev/zwave"
+    volumes:
+      - ./store:/usr/src/app/store
+EOFB
+
+cat <<EOFC > ~/docker/frigate/docker-compose.yml
+version: '3.9'
+services:
+  frigate:
+    container_name: frigate
+    image: ghcr.io/blakeblackshear/frigate:stable
+    restart: unless-stopped
+    privileged: true
+    shm_size: 1g
+    devices:
+      - /dev/dri:/dev/dri
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./config:/config
+      - /etc/localtime:/etc/localtime:ro
+      - /media/frigate:/media/frigate
+EOFC
+
+cat <<EOFD > ~/docker/portainer/docker-compose.yml
+version: "3.9"
+services:
+  portainer:
+    container_name: portainer
+    image: portainer/portainer-ce:latest
+    restart: unless-stopped
+    ports:
+      - "9443:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+EOFD
+
+cat <<EOFE > ~/docker/watchtower/docker-compose.yml
+version: "3.9"
+services:
+  watchtower:
+    container_name: watchtower
+    image: containrrr/watchtower
+    restart: always
+    command: --cleanup --schedule "0 0 4 * * *"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+EOFE
+
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo systemctl enable tailscaled
+sudo systemctl start tailscaled
+
+sudo ufw allow 22/tcp
+sudo ufw allow 8123/tcp
+sudo ufw allow 9443/tcp
+sudo ufw allow 5000/tcp
+sudo ufw --force enable
+
+cd ~/docker/homeassistant && docker-compose up -d
+cd ~/docker/zwavejs && docker-compose up -d
+cd ~/docker/frigate && docker-compose up -d
+cd ~/docker/portainer && docker-compose up -d
+cd ~/docker/watchtower && docker-compose up -d
+
+IP=$(hostname -I | awk '{print $1}')
+
+echo "============================================"
+echo "🎉 INSTALL COMPLETE — HOMELAB IS RUNNING"
+echo "============================================"
+echo "Home Assistant → http://$IP:8123"
+echo "Z-Wave JS UI → http://$IP:8091"
+echo "Frigate → http://$IP:5000"
+echo "Portainer → https://$IP:9443"
+echo ""
+echo "Tailscale → run: sudo tailscale up"
+echo "============================================"
+EOF
